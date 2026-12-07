@@ -1,0 +1,736 @@
+package com.compilingprojects.mobile;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.Gravity;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public final class MainActivity extends Activity {
+    private static final int PICK_PROJECT = 100;
+    private static final int PICK_TOOLCHAIN = 101;
+    private static final int SAVE_APK = 102;
+
+    private final int bg = Color.rgb(11, 16, 32);
+    private final int panel = Color.rgb(22, 30, 52);
+    private final int text = Color.rgb(238, 242, 255);
+    private final int muted = Color.rgb(157, 169, 194);
+    private final int blue = Color.rgb(80, 129, 255);
+    private final int green = Color.rgb(47, 190, 133);
+    private final int red = Color.rgb(230, 84, 102);
+
+    private LinearLayout content;
+    private TextView projectValue, toolchainValue, statusValue, progressValue, etaValue, logValue, storageValue;
+    private ProgressBar progressBar;
+    private Button buildButton, cancelButton, saveButton, shareButton, installButton;
+    private File projectRoot, currentApk, workspaceRoot, outputRoot, toolchainRoot;
+    private BuildEngine.Toolchain toolchain;
+    private BuildEngine engine;
+    private Thread buildThread;
+    private boolean building;
+    private boolean useSd;
+    private final StringBuilder visibleLog = new StringBuilder();
+    private int taskCount = 0;
+    private int totalTasks = -1;
+    private static final Pattern TOTAL_PATTERN = Pattern.compile("APK_BUILDER_TASK_COUNT=(\\d+)");
+    private static final Pattern TASK_PATTERN = Pattern.compile("^> Task (:[^ ]+)");
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setStatusBarColor(bg);
+        getWindow().setNavigationBarColor(bg);
+        SharedPreferences prefs = getSharedPreferences("builder", MODE_PRIVATE);
+        useSd = prefs.getBoolean("use_sd", false);
+        toolchainRoot = new File(getFilesDir(), "toolchain");
+        outputRoot = new File(getFilesDir(), "apk-output");
+        if (!outputRoot.exists()) outputRoot.mkdirs();
+        workspaceRoot = resolveWorkspace();
+        engine = new BuildEngine();
+        buildUi();
+        loadPreviousProject();
+        refreshToolchainStatus();
+        refreshStorageStatus();
+        refreshButtons();
+    }
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(bg);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(24), dp(20), dp(28));
+        scroll.addView(content);
+        setContentView(scroll);
+
+        TextView eyebrow = textView("ANDROID • OFFLINE BUILD", 11, muted, true);
+        content.addView(eyebrow);
+        TextView title = textView("Pocket APK Builder", 28, text, true);
+        LinearLayout.LayoutParams titleLp = params(-1, -2);
+        titleLp.topMargin = dp(5);
+        content.addView(title, titleLp);
+        TextView subtitle = textView("בוחרים פרויקט ZIP, בונים מקומית ושומרים APK.", 14, muted, false);
+        LinearLayout.LayoutParams subLp = params(-1, -2);
+        subLp.topMargin = dp(6);
+        content.addView(subtitle, subLp);
+
+        LinearLayout projectCard = card();
+        addSectionTitle(projectCard, "01  פרויקט");
+        projectValue = textView("עדיין לא נבחר פרויקט", 14, muted, false);
+        projectCard.addView(projectValue, params(-1, -2));
+        Button choose = button("בחירת קובץ ZIP", blue);
+        choose.setOnClickListener(v -> pickFile(PICK_PROJECT));
+        projectCard.addView(choose, topMargin(12));
+        content.addView(projectCard, topMargin(20));
+
+        LinearLayout toolsCard = card();
+        addSectionTitle(toolsCard, "02  סביבת קומפילציה");
+        toolchainValue = textView("לא הותקנה חבילת כלים אופליין", 14, muted, false);
+        toolsCard.addView(toolchainValue, params(-1, -2));
+        Button importTools = button("ייבוא חבילת כלים ZIP", Color.rgb(50, 65, 95));
+        importTools.setOnClickListener(v -> pickFile(PICK_TOOLCHAIN));
+        toolsCard.addView(importTools, topMargin(12));
+        TextView toolNote = textView("ה-JDK, Gradle, Android SDK ותלויות Gradle חייבים להיות בחבילה המקומית. האפליקציה אינה מורידה רכיבים בזמן בנייה.", 12, muted, false);
+        toolsCard.addView(toolNote, topMargin(8));
+        content.addView(toolsCard, topMargin(12));
+
+        LinearLayout buildCard = card();
+        addSectionTitle(buildCard, "03  בנייה");
+        statusValue = textView("מוכן לבדיקת פרויקט", 14, text, true);
+        buildCard.addView(statusValue, params(-1, -2));
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        LinearLayout.LayoutParams barLp = topMargin(14);
+        barLp.height = dp(9);
+        buildCard.addView(progressBar, barLp);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        progressValue = textView("0%", 13, text, true);
+        etaValue = textView("זמן נותר: —", 12, muted, false);
+        row.addView(progressValue, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(etaValue, new LinearLayout.LayoutParams(-2, -2));
+        buildCard.addView(row, topMargin(8));
+        buildButton = button("BUILD APK", green);
+        buildButton.setOnClickListener(v -> startBuild());
+        buildCard.addView(buildButton, topMargin(15));
+        cancelButton = button("ביטול בנייה", red);
+        cancelButton.setOnClickListener(v -> cancelBuild());
+        buildCard.addView(cancelButton, topMargin(8));
+        TextView buildNote = textView("במהלך הבנייה יש להשאיר את האפליקציה פתוחה. במכשירים עם 4GB RAM הבנייה מוגבלת לשני workers ולזיכרון JVM מצומצם.", 12, muted, false);
+        buildCard.addView(buildNote, topMargin(10));
+        content.addView(buildCard, topMargin(12));
+
+        LinearLayout resultCard = card();
+        addSectionTitle(resultCard, "04  תוצאה");
+        saveButton = button("שמירת APK…", blue);
+        saveButton.setOnClickListener(v -> saveApk());
+        resultCard.addView(saveButton, params(-1, -2));
+        shareButton = button("שיתוף APK", Color.rgb(50, 65, 95));
+        shareButton.setOnClickListener(v -> shareApk());
+        resultCard.addView(shareButton, topMargin(8));
+        installButton = button("התקנת APK", Color.rgb(50, 65, 95));
+        installButton.setOnClickListener(v -> installApk());
+        resultCard.addView(installButton, topMargin(8));
+        content.addView(resultCard, topMargin(12));
+
+        LinearLayout storageCard = card();
+        addSectionTitle(storageCard, "אחסון");
+        storageValue = textView("", 13, muted, false);
+        storageCard.addView(storageValue, params(-1, -2));
+        Button storageButton = button("החלפת מיקום הפרויקט", Color.rgb(50, 65, 95));
+        storageButton.setOnClickListener(v -> toggleStorage());
+        storageCard.addView(storageButton, topMargin(10));
+        content.addView(storageCard, topMargin(12));
+
+        LinearLayout logCard = card();
+        addSectionTitle(logCard, "יומן בנייה ואבחון");
+        logValue = textView("כאן יופיעו שלבי הבנייה והשגיאות המדויקות.", 12, muted, false);
+        logValue.setTypeface(Typeface.MONOSPACE);
+        logValue.setTextIsSelectable(true);
+        logCard.addView(logValue, params(-1, -2));
+        content.addView(logCard, topMargin(12));
+
+        TextView footer = textView("Offline mode • Gradle projects • APK output", 11, muted, false);
+        footer.setGravity(Gravity.CENTER);
+        content.addView(footer, topMargin(18));
+    }
+
+    private LinearLayout card() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+        box.setBackground(round(panel, 18));
+        return box;
+    }
+
+    private void addSectionTitle(LinearLayout parent, String value) {
+        TextView label = textView(value, 15, text, true);
+        LinearLayout.LayoutParams lp = params(-1, -2);
+        lp.bottomMargin = dp(12);
+        parent.addView(label, lp);
+    }
+
+    private TextView textView(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return view;
+    }
+
+    private Button button(String label, int color) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(14);
+        button.setAllCaps(false);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setPadding(dp(14), dp(8), dp(14), dp(8));
+        button.setBackground(round(color, 13));
+        return button;
+    }
+
+    private GradientDrawable round(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radius));
+        return shape;
+    }
+
+    private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private LinearLayout.LayoutParams params(int width, int height) {
+        return new LinearLayout.LayoutParams(width, height);
+    }
+
+    private LinearLayout.LayoutParams topMargin(int value) {
+        LinearLayout.LayoutParams lp = params(-1, -2);
+        lp.topMargin = dp(value);
+        return lp;
+    }
+
+    private void pickFile(int requestCode) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, requestCode);
+        } catch (ActivityNotFoundException e) {
+            toast("לא נמצא מנהל קבצים לבחירת ZIP");
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == PICK_PROJECT) importProject(uri);
+        else if (requestCode == PICK_TOOLCHAIN) importToolchain(uri);
+        else if (requestCode == SAVE_APK) copyApkToUri(uri);
+    }
+
+    private void importProject(Uri uri) {
+        statusValue.setText("מעתיק ומחלץ פרויקט…");
+        appendLog("קבלת ZIP והתחלת חילוץ בטוח.");
+        new Thread(() -> {
+            try {
+                File input = new File(getCacheDir(), "project-import.zip");
+                copyUri(uri, input, 2L * 1024L * 1024L * 1024L);
+                File extracted = new File(workspaceRoot, "project");
+                SafeArchive.extractProject(input, extracted);
+                File detected = SafeArchive.findProjectRoot(extracted);
+                projectRoot = detected;
+                getSharedPreferences("builder", MODE_PRIVATE).edit()
+                        .putString("project_path", detected.getAbsolutePath()).apply();
+                runOnUiThread(() -> {
+                    projectValue.setText(detected.getName() + "\n" + detected.getAbsolutePath());
+                    statusValue.setText("הפרויקט נטען ומוכן");
+                    appendLog("זוהה פרויקט Gradle: " + detected.getAbsolutePath());
+                    refreshButtons();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    statusValue.setText("טעינת הפרויקט נכשלה");
+                    appendLog("שגיאה בחילוץ: " + e.getMessage());
+                    refreshButtons();
+                    dialog("לא ניתן לטעון את הפרויקט", safeMessage(e));
+                });
+            }
+        }, "project-import").start();
+    }
+
+    private void importToolchain(Uri uri) {
+        statusValue.setText("מייבא חבילת כלים…");
+        appendLog("ייבוא חבילת סביבת קומפילציה.");
+        new Thread(() -> {
+            try {
+                File input = new File(getCacheDir(), "toolchain-import.zip");
+                copyUri(uri, input, 10L * 1024L * 1024L * 1024L);
+                File temp = new File(getFilesDir(), "toolchain-importing");
+                SafeArchive.extractToolchain(input, temp);
+                File manifest = findManifest(temp);
+                if (manifest == null) throw new IOException("לא נמצא builder-toolchain.json בחבילה");
+                JSONObject config = new JSONObject(readText(manifest));
+                File root = manifest.getParentFile();
+                File jdk = safeChild(root, config.optString("jdkHome", "jdk"));
+                File gradle = safeChild(root, config.optString("gradleHome", "gradle"));
+                File sdk = safeChild(root, config.optString("androidSdk", "android-sdk"));
+                File gradleHome = safeChild(root, config.optString("gradleUserHome", "gradle-user-home"));
+                validateToolchain(jdk, gradle, sdk, gradleHome);
+                SafeArchive.deleteTree(toolchainRoot);
+                if (!root.renameTo(toolchainRoot)) {
+                    copyDirectory(root, toolchainRoot);
+                    SafeArchive.deleteTree(temp);
+                } else {
+                    SafeArchive.deleteTree(temp);
+                }
+                toolchain = new BuildEngine.Toolchain(toolchainRoot,
+                        new File(toolchainRoot, config.optString("jdkHome", "jdk")),
+                        new File(toolchainRoot, config.optString("gradleHome", "gradle")),
+                        new File(toolchainRoot, config.optString("androidSdk", "android-sdk")),
+                        new File(toolchainRoot, config.optString("gradleUserHome", "gradle-user-home")),
+                        new File("/system/bin/sh"));
+                markExecutables(toolchainRoot);
+                runOnUiThread(() -> {
+                    toolchainValue.setText("חבילת כלים אותרה: JDK + Gradle + Android SDK");
+                    statusValue.setText("סביבת הכלים הותקנה");
+                    appendLog("סביבת הכלים הועתקה לאחסון הפנימי ונבדקה מבנית.");
+                    refreshButtons();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    statusValue.setText("ייבוא חבילת הכלים נכשל");
+                    appendLog("שגיאה בחבילת כלים: " + e.getMessage());
+                    refreshButtons();
+                    dialog("חבילת הכלים אינה תקינה", safeMessage(e));
+                });
+            }
+        }, "toolchain-import").start();
+    }
+
+    private File findManifest(File root) {
+        File direct = new File(root, "builder-toolchain.json");
+        if (direct.isFile()) return direct;
+        File[] children = root.listFiles();
+        if (children != null) for (File child : children) {
+            if (child.isDirectory()) {
+                File candidate = new File(child, "builder-toolchain.json");
+                if (candidate.isFile()) return candidate;
+            }
+        }
+        return null;
+    }
+
+    private File safeChild(File root, String relative) throws IOException {
+        File child = new File(root, relative);
+        String base = root.getCanonicalPath() + File.separator;
+        if (!child.getCanonicalPath().startsWith(base)) throw new IOException("נתיב לא בטוח בחבילת הכלים");
+        return child;
+    }
+
+    private void validateToolchain(File jdk, File gradle, File sdk, File gradleHome) throws IOException {
+        if (!new File(jdk, "bin/java").isFile()) throw new IOException("חסר jdk/bin/java");
+        if (!new File(gradle, "bin/gradle").isFile()) throw new IOException("חסר gradle/bin/gradle");
+        if (!new File(sdk, "platforms").isDirectory()) throw new IOException("חסרה תיקיית android-sdk/platforms");
+        if (!new File(sdk, "build-tools").isDirectory()) throw new IOException("חסרה תיקיית android-sdk/build-tools");
+        if (!gradleHome.isDirectory()) throw new IOException("חסרה תיקיית gradle-user-home עם מטמון תלויות אופליין");
+        if (findNamedFile(sdk, "aapt2") == null || findNamedFile(sdk, "android.jar") == null) {
+            throw new IOException("חסרים aapt2 או android.jar");
+        }
+    }
+
+    private File findNamedFile(File root, String name) {
+        if (root == null || !root.isDirectory()) return null;
+        File[] children = root.listFiles();
+        if (children == null) return null;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                File found = findNamedFile(child, name);
+                if (found != null) return found;
+            } else if (name.equals(child.getName())) return child;
+        }
+        return null;
+    }
+
+    private void markExecutables(File root) {
+        File java = new File(root, "jdk/bin/java");
+        File gradle = new File(root, "gradle/bin/gradle");
+        //noinspection ResultOfMethodCallIgnored
+        java.setExecutable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        gradle.setExecutable(true, false);
+    }
+
+    private void copyDirectory(File source, File destination) throws IOException {
+        if (source.isDirectory()) {
+            if (!destination.mkdirs() && !destination.isDirectory()) throw new IOException("לא ניתן ליצור תיקיית כלים");
+            File[] files = source.listFiles();
+            if (files != null) for (File f : files) copyDirectory(f, new File(destination, f.getName()));
+        } else {
+            copyFile(source, destination);
+        }
+    }
+
+    private void loadPreviousProject() {
+        String path = getSharedPreferences("builder", MODE_PRIVATE).getString("project_path", null);
+        if (path == null) return;
+        File saved = new File(path);
+        if (saved.isDirectory()) {
+            projectRoot = saved;
+            projectValue.setText(saved.getName() + "\n" + saved.getAbsolutePath());
+        }
+    }
+
+    private void refreshToolchainStatus() {
+        File manifest = findManifest(toolchainRoot);
+        if (manifest == null) {
+            toolchainValue.setText("לא הותקנה חבילת כלים אופליין");
+            toolchain = null;
+            return;
+        }
+        try {
+            JSONObject config = new JSONObject(readText(manifest));
+            File root = manifest.getParentFile();
+            File jdk = new File(root, config.optString("jdkHome", "jdk"));
+            File gradle = new File(root, config.optString("gradleHome", "gradle"));
+            File sdk = new File(root, config.optString("androidSdk", "android-sdk"));
+            File gh = new File(root, config.optString("gradleUserHome", "gradle-user-home"));
+            validateToolchain(jdk, gradle, sdk, gh);
+            toolchain = new BuildEngine.Toolchain(root, jdk, gradle, sdk, gh, new File("/system/bin/sh"));
+            toolchainValue.setText("מוכנה: JDK + Gradle + Android SDK");
+        } catch (Exception e) {
+            toolchain = null;
+            toolchainValue.setText("חבילת הכלים קיימת אך אינה שלמה: " + e.getMessage());
+        }
+    }
+
+    private File resolveWorkspace() {
+        File internal = new File(getFilesDir(), "workspace");
+        if (!useSd) {
+            if (!internal.exists()) internal.mkdirs();
+            return internal;
+        }
+        File sd = findRemovableWorkspace();
+        if (sd != null) return sd;
+        if (!internal.exists()) internal.mkdirs();
+        return internal;
+    }
+
+    private File findRemovableWorkspace() {
+        File[] dirs = getExternalFilesDirs(null);
+        if (dirs == null) return null;
+        for (int i = 1; i < dirs.length; i++) {
+            File dir = dirs[i];
+            if (dir == null) continue;
+            try {
+                if (Environment.isExternalStorageRemovable(dir)
+                        && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(dir))) {
+                    File candidate = new File(dir, "PocketApkBuilder");
+                    if ((!candidate.exists() && candidate.mkdirs()) || candidate.isDirectory()) return candidate;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private void refreshStorageStatus() {
+        File sd = findRemovableWorkspace();
+        if (useSd && sd != null) {
+            workspaceRoot = sd;
+            storageValue.setText("הפרויקטים והקבצים הזמניים: כרטיס SD. קובצי ההפעלה של הכלים נשארים בזיכרון הפנימי.");
+        } else {
+            workspaceRoot = new File(getFilesDir(), "workspace");
+            if (!workspaceRoot.exists()) workspaceRoot.mkdirs();
+            storageValue.setText(sd == null
+                    ? "לא זוהה כרטיס SD זמין. הפרויקטים נשמרים באחסון הפנימי."
+                    : "הפרויקטים נשמרים באחסון הפנימי. אפשר להעביר לכרטיס SD.");
+            if (useSd && sd == null) useSd = false;
+        }
+    }
+
+    private void toggleStorage() {
+        File sd = findRemovableWorkspace();
+        if (sd == null) {
+            toast("לא זוהה כרטיס SD שניתן לכתיבה");
+            return;
+        }
+        if (projectRoot != null) dialog("החלפת מיקום", "כדי להעביר פרויקט קיים, ייבא אותו מחדש אחרי החלפת מיקום האחסון.");
+        useSd = !useSd;
+        getSharedPreferences("builder", MODE_PRIVATE).edit().putBoolean("use_sd", useSd).apply();
+        refreshStorageStatus();
+        toast(useSd ? "אחסון פרויקטים בכרטיס SD" : "אחסון פרויקטים בזיכרון הפנימי");
+    }
+
+    private void startBuild() {
+        if (building || projectRoot == null || toolchain == null) return;
+        building = true;
+        currentApk = null;
+        visibleLog.setLength(0);
+        taskCount = 0;
+        totalTasks = -1;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        statusValue.setText("מכין סביבת בנייה אופליין…");
+        progressBar.setProgress(3);
+        progressValue.setText("3%");
+        etaValue.setText("מחשב זמן…");
+        appendLog("התחלת Gradle במצב --offline.");
+        refreshButtons();
+
+        buildThread = new Thread(() -> {
+            try {
+                BuildEngine.Result result = engine.build(projectRoot, toolchain, outputRoot,
+                        (line, completed, total, elapsed) -> runOnUiThread(() -> updateProgress(line, completed, total, elapsed)));
+                runOnUiThread(() -> finishBuild(result));
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    building = false;
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    statusValue.setText("הבנייה נכשלה");
+                    progressBar.setProgress(0);
+                    progressValue.setText("0%");
+                    etaValue.setText("זמן נותר: —");
+                    appendLog("BUILD ERROR: " + e.getClass().getSimpleName() + ": " + safeMessage(e));
+                    refreshButtons();
+                    dialog("הבנייה נכשלה", safeMessage(e));
+                });
+            }
+        }, "apk-builder");
+        buildThread.start();
+    }
+
+    private void updateProgress(String line, int completed, int total, long elapsed) {
+        if (!building) return;
+        if (line != null && line.length() > 0) {
+            appendLog(line);
+            Matcher totalMatcher = TOTAL_PATTERN.matcher(line);
+            if (totalMatcher.find()) {
+                try { totalTasks = Integer.parseInt(totalMatcher.group(1)); } catch (NumberFormatException ignored) {}
+            }
+            Matcher taskMatcher = TASK_PATTERN.matcher(line);
+            if (taskMatcher.find()) taskCount = Math.max(taskCount, completed);
+        }
+        if (total > 0) totalTasks = total;
+        int percent = totalTasks > 0
+                ? 8 + (int) Math.min(84, Math.round(84.0 * taskCount / totalTasks))
+                : Math.min(88, 8 + taskCount * 3);
+        progressBar.setProgress(percent);
+        progressValue.setText(percent + "%");
+        if (totalTasks > 0 && taskCount > 0 && elapsed > 0 && taskCount < totalTasks) {
+            long estimate = (long) ((elapsed / (double) taskCount) * (totalTasks - taskCount));
+            etaValue.setText("נותרו בערך " + formatTime(estimate));
+        } else {
+            etaValue.setText(totalTasks > 0 ? "מסיים שלבים…" : "מחשב זמן…");
+        }
+        statusValue.setText(totalTasks > 0
+                ? "בונה: " + taskCount + " מתוך " + totalTasks + " משימות"
+                : "Gradle עובד…");
+    }
+
+    private void finishBuild(BuildEngine.Result result) {
+        building = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (result.success()) {
+            currentApk = result.apk;
+            progressBar.setProgress(100);
+            progressValue.setText("100%");
+            etaValue.setText("הסתיים");
+            statusValue.setText("הבנייה הצליחה");
+            appendLog("APK נוצר: " + currentApk.getAbsolutePath());
+            appendLog("גודל: " + (currentApk.length() / 1024) + " KB");
+            toast("ה-APK מוכן");
+        } else {
+            progressBar.setProgress(0);
+            progressValue.setText("נכשל");
+            etaValue.setText("זמן נותר: —");
+            statusValue.setText("הבנייה נכשלה");
+            appendLog(result.diagnosis);
+            if (result.log != null) appendLog("יומן מלא: " + result.log.getAbsolutePath());
+            dialog("הבנייה נכשלה", result.diagnosis);
+        }
+        refreshButtons();
+    }
+
+    private void cancelBuild() {
+        if (!building) return;
+        engine.cancel();
+        statusValue.setText("בקשת ביטול נשלחה…");
+        appendLog("המשתמש ביקש לעצור את תהליך Gradle.");
+    }
+
+    private void saveApk() {
+        if (!isApkReady()) return;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/vnd.android.package-archive");
+        intent.putExtra(Intent.EXTRA_TITLE, currentApk.getName());
+        startActivityForResult(intent, SAVE_APK);
+    }
+
+    private void copyApkToUri(Uri uri) {
+        if (!isApkReady()) return;
+        new Thread(() -> {
+            try (InputStream in = new FileInputStream(currentApk);
+                 OutputStream out = getContentResolver().openOutputStream(uri, "w")) {
+                if (out == null) throw new IOException("לא ניתן לפתוח יעד שמירה");
+                byte[] buffer = new byte[64 * 1024];
+                int count;
+                while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                out.flush();
+                runOnUiThread(() -> toast("ה-APK נשמר בהצלחה"));
+            } catch (Exception e) {
+                runOnUiThread(() -> dialog("שמירת APK נכשלה", safeMessage(e)));
+            }
+        }).start();
+    }
+
+    private void shareApk() {
+        if (!isApkReady()) return;
+        Uri uri = ApkProvider.uriFor(currentApk, getPackageName() + ".apkprovider");
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("application/vnd.android.package-archive");
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(send, "שיתוף קובץ APK"));
+    }
+
+    private void installApk() {
+        if (!isApkReady()) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            Intent settings = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(settings);
+            toast("אפשר הרשאת התקנת אפליקציות ואז לחץ שוב על התקנה");
+            return;
+        }
+        Uri uri = ApkProvider.uriFor(currentApk, getPackageName() + ".apkprovider");
+        Intent view = new Intent(Intent.ACTION_VIEW);
+        view.setDataAndType(uri, "application/vnd.android.package-archive");
+        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(view);
+        } catch (ActivityNotFoundException e) {
+            toast("לא נמצא מתקין חבילות במכשיר");
+        }
+    }
+
+    private boolean isApkReady() {
+        if (currentApk == null || !currentApk.isFile()) {
+            toast("עדיין לא נוצר APK");
+            return false;
+        }
+        return true;
+    }
+
+    private void refreshButtons() {
+        boolean ready = currentApk != null && currentApk.isFile();
+        saveButton.setEnabled(ready);
+        shareButton.setEnabled(ready);
+        installButton.setEnabled(ready);
+        buildButton.setEnabled(!building && projectRoot != null && toolchain != null);
+        cancelButton.setEnabled(building);
+        buildButton.setAlpha(buildButton.isEnabled() ? 1f : 0.45f);
+        cancelButton.setAlpha(cancelButton.isEnabled() ? 1f : 0.45f);
+        saveButton.setAlpha(ready ? 1f : 0.45f);
+        shareButton.setAlpha(ready ? 1f : 0.45f);
+        installButton.setAlpha(ready ? 1f : 0.45f);
+    }
+
+    private void appendLog(String line) {
+        if (logValue == null) return;
+        visibleLog.append(line == null ? "" : line).append('\n');
+        if (visibleLog.length() > 24000) visibleLog.delete(0, visibleLog.length() - 18000);
+        logValue.setText(visibleLog.toString());
+    }
+
+    private void copyUri(Uri uri, File destination, long maxBytes) throws IOException {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             OutputStream out = new FileOutputStream(destination)) {
+            if (in == null) throw new IOException("לא ניתן לקרוא את קובץ המקור");
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            long total = 0;
+            while ((count = in.read(buffer)) != -1) {
+                total += count;
+                if (total > maxBytes) throw new IOException("הקובץ גדול מדי");
+                out.write(buffer, 0, count);
+            }
+            out.flush();
+        }
+    }
+
+    private String readText(File file) throws IOException {
+        try (InputStream in = new FileInputStream(file);
+             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = in.read(buffer)) != -1) bytes.write(buffer, 0, count);
+            return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private void copyFile(File from, File to) throws IOException {
+        File parent = to.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IOException("לא ניתן ליצור תיקיית יעד");
+        try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+        }
+    }
+
+    private String safeMessage(Exception e) { return e.getMessage() == null ? e.toString() : e.getMessage(); }
+
+    private String formatTime(long millis) {
+        long seconds = Math.max(0, millis / 1000);
+        long minutes = seconds / 60;
+        seconds %= 60;
+        return minutes > 0 ? String.format(Locale.US, "%d:%02d דקות", minutes, seconds)
+                : String.format(Locale.US, "%d שניות", seconds);
+    }
+
+    private void dialog(String title, String message) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setPositiveButton("סגור", null).show();
+    }
+
+    private void toast(String value) { Toast.makeText(this, value, Toast.LENGTH_LONG).show(); }
+
+    @Override protected void onDestroy() {
+        if (building) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        super.onDestroy();
+    }
+}
