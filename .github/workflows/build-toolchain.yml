@@ -88,11 +88,11 @@ jobs:
           from pathlib import Path
 
           text = Path("f-droid-patches/bootstrap-patches/name-change-helper.patch").read_text()
-          start = text.index("--- a/packages/termux-am/build.sh\\n")
-          end = text.find("\\ndiff --git ", start)
+          start = text.index("--- a/packages/termux-am/build.sh\n")
+          end = text.find("\ndiff --git ", start)
           if end < 0:
               end = len(text)
-          hunk = text[start:end].strip() + "\\n"
+          hunk = text[start:end].strip() + "\n"
           Path("/tmp/termux-am-only.patch").write_text(hunk)
           PY
           (cd /tmp/termux-am-patch-test && patch -p1 < /tmp/termux-am-only.patch)
