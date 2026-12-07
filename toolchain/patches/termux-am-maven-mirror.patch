@@ -1,6 +1,6 @@
 --- a/packages/termux-am/build.sh
 +++ b/packages/termux-am/build.sh
-@@ -16,6 +16,19 @@
+@@ -15,4 +15,16 @@
  termux_step_post_get_source() {
 +	# Maven Central returned HTTP 429 for many Android Gradle Plugin transitives
 +	# during the last bootstrap build. Put independent Google Cloud Storage
