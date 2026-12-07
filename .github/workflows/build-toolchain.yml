@@ -49,18 +49,12 @@ jobs:
           mkdir -p /tmp/android-sdk/cmdline-tools/latest
           cp -a /tmp/android-cmdline/cmdline-tools/. /tmp/android-sdk/cmdline-tools/latest/
           yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk --licenses
-          /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk "platforms;android-35"
+          /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk "platforms;android-35" "build-tools;35.0.0"
           cp -a /tmp/android-sdk/platforms toolchain-output/android-sdk/
-          mkdir -p toolchain-output/android-sdk/build-tools/35.0.0
-          cat > toolchain-output/android-sdk/build-tools/35.0.0/source.properties <<'EOF'
-          Pkg.Desc=Android SDK Build-Tools 35
-          Pkg.UserSrc=false
-          Pkg.Revision=35.0.0
-          EOF
+          cp -a /tmp/android-sdk/build-tools toolchain-output/android-sdk/
           curl -fL --retry 5 --retry-all-errors             https://services.gradle.org/distributions/gradle-8.11.1-bin.zip             -o /tmp/gradle-8.11.1-bin.zip
           unzip -q /tmp/gradle-8.11.1-bin.zip -d toolchain-output/gradle
           test -s toolchain-output/android-sdk/platforms/android-35/android.jar
-          test -x /tmp/termux-generator/termux-packages-main/output/aapt2_*.deb || true
 
       - name: Prepare ARM64 Android aapt2 in the SDK layout
         shell: bash
@@ -68,10 +62,12 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/bootstrap-prefix
           unzip -q toolchain-output/bootstrap-aarch64.zip -d /tmp/bootstrap-prefix
-          test -s /tmp/bootstrap-prefix/bin/aapt2
-          cp /tmp/bootstrap-prefix/bin/aapt2 toolchain-output/android-sdk/build-tools/35.0.0/aapt2
-          chmod 755 toolchain-output/android-sdk/build-tools/35.0.0/aapt2
-          file toolchain-output/android-sdk/build-tools/35.0.0/aapt2
+          for tool in aapt aapt2 aidl zipalign; do
+            test -s "/tmp/bootstrap-prefix/bin/$tool"
+            cp "/tmp/bootstrap-prefix/bin/$tool" "toolchain-output/android-sdk/build-tools/35.0.0/$tool"
+            chmod 755 "toolchain-output/android-sdk/build-tools/35.0.0/$tool"
+            file "toolchain-output/android-sdk/build-tools/35.0.0/$tool"
+          done
           readelf -h toolchain-output/android-sdk/build-tools/35.0.0/aapt2 | grep -E 'Class:|Machine:'
 
       - name: Warm Gradle cache for the supported Android project baseline
@@ -152,7 +148,7 @@ jobs:
               }
           }
           EOF
-          export ANDROID_HOME="$GITHUB_WORKSPACE/toolchain-output/android-sdk"
+          export ANDROID_HOME="/tmp/android-sdk"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export GRADLE_USER_HOME="$GITHUB_WORKSPACE/toolchain-output/gradle-user-home"
           toolchain-output/gradle/gradle-8.11.1/bin/gradle             -p /tmp/prewarm --no-daemon --stacktrace :app:assembleDebug
