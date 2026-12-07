@@ -310,6 +310,7 @@ public final class MainActivity extends Activity {
                 File gradle = safeChild(root, config.optString("gradleHome", "gradle"));
                 File sdk = safeChild(root, config.optString("androidSdk", "android-sdk"));
                 File gradleHome = safeChild(root, config.optString("gradleUserHome", "gradle-user-home"));
+                markExecutables(root, jdk, gradle, sdk);
                 validateToolchain(jdk, gradle, sdk, gradleHome);
                 SafeArchive.deleteTree(toolchainRoot);
                 if (!root.renameTo(toolchainRoot)) {
@@ -324,7 +325,8 @@ public final class MainActivity extends Activity {
                         new File(toolchainRoot, config.optString("androidSdk", "android-sdk")),
                         new File(toolchainRoot, config.optString("gradleUserHome", "gradle-user-home")),
                         new File("/system/bin/sh"));
-                markExecutables(toolchainRoot);
+                markExecutables(toolchainRoot, toolchain.jdk, toolchain.gradle, toolchain.sdk);
+                validateToolchain(toolchain.jdk, toolchain.gradle, toolchain.sdk, toolchain.gradleUserHome);
                 runOnUiThread(() -> {
                     toolchainValue.setText("חבילת כלים אותרה: JDK + Gradle + Android SDK");
                     statusValue.setText("סביבת הכלים הותקנה");
@@ -363,13 +365,16 @@ public final class MainActivity extends Activity {
     }
 
     private void validateToolchain(File jdk, File gradle, File sdk, File gradleHome) throws IOException {
-        if (!new File(jdk, "bin/java").isFile()) throw new IOException("חסר jdk/bin/java");
-        if (!new File(gradle, "bin/gradle").isFile()) throw new IOException("חסר gradle/bin/gradle");
+        File java = new File(jdk, "bin/java");
+        File gradleScript = new File(gradle, "bin/gradle");
+        if (!java.isFile() || !java.canExecute()) throw new IOException("jdk/bin/java חסר או לא סומן להרצה עבור ARM64/Android");
+        if (!gradleScript.isFile()) throw new IOException("חסר gradle/bin/gradle");
         if (!new File(sdk, "platforms").isDirectory()) throw new IOException("חסרה תיקיית android-sdk/platforms");
         if (!new File(sdk, "build-tools").isDirectory()) throw new IOException("חסרה תיקיית android-sdk/build-tools");
         if (!gradleHome.isDirectory()) throw new IOException("חסרה תיקיית gradle-user-home עם מטמון תלויות אופליין");
-        if (findNamedFile(sdk, "aapt2") == null || findNamedFile(sdk, "android.jar") == null) {
-            throw new IOException("חסרים aapt2 או android.jar");
+        File aapt2 = findNamedFile(sdk, "aapt2");
+        if (aapt2 == null || !aapt2.canExecute() || findNamedFile(sdk, "android.jar") == null) {
+            throw new IOException("חסר aapt2 בר-הרצה או android.jar");
         }
     }
 
@@ -386,13 +391,37 @@ public final class MainActivity extends Activity {
         return null;
     }
 
-    private void markExecutables(File root) {
-        File java = new File(root, "jdk/bin/java");
-        File gradle = new File(root, "gradle/bin/gradle");
-        //noinspection ResultOfMethodCallIgnored
-        java.setExecutable(true, false);
-        //noinspection ResultOfMethodCallIgnored
-        gradle.setExecutable(true, false);
+    private void markExecutables(File root, File jdk, File gradle, File sdk) {
+        markExecutableTree(new File(jdk, "bin"));
+        markExecutableTree(new File(gradle, "bin"));
+        markExecutableTree(new File(sdk, "build-tools"));
+    }
+
+    // ZIP extraction does not reliably preserve Unix executable bits. Reapply them
+    // only to ELF binaries and shebang scripts, rather than making every file executable.
+    private void markExecutableTree(File directory) {
+        File[] files = directory == null ? null : directory.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isDirectory()) {
+                markExecutableTree(file);
+            } else if (isExecutableFile(file)) {
+                //noinspection ResultOfMethodCallIgnored
+                file.setExecutable(true, false);
+            }
+        }
+    }
+
+    private boolean isExecutableFile(File file) {
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] header = new byte[4];
+            int count = in.read(header);
+            if (count >= 4 && header[0] == 0x7f && header[1] == 'E'
+                    && header[2] == 'L' && header[3] == 'F') return true;
+            if (count >= 2 && header[0] == '#' && header[1] == '!') return true;
+        } catch (IOException ignored) {
+        }
+        return false;
     }
 
     private void copyDirectory(File source, File destination) throws IOException {
