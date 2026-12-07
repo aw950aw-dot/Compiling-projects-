@@ -22,8 +22,8 @@ jobs:
       - name: Install host build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y             git curl wget unzip zip xz-utils jq python3 file patch             build-essential cmake ninja-build pkg-config             lib32stdc++6 lib32z1 zlib1g-dev             openjdk-17-jdk docker.io
-          sudo systemctl start docker
+          sudo apt-get install -y             git curl wget unzip zip xz-utils jq python3 file patch             build-essential cmake ninja-build pkg-config             lib32stdc++6 lib32z1 zlib1g-dev             openjdk-17-jdk
+          sudo systemctl start docker || sudo service docker start
           docker version
           java -version
 
