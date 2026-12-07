@@ -1,0 +1,20 @@
+--- a/packages/termux-am/build.sh
++++ b/packages/termux-am/build.sh
+@@ -16,6 +16,19 @@
+ termux_step_post_get_source() {
++	# Maven Central returned HTTP 429 for many Android Gradle Plugin transitives
++	# during the last bootstrap build. Put independent Google Cloud Storage
++	# Maven Central mirrors before mavenCentral() for both buildscript and
++	# project dependencies, keeping the canonical repository as the fallback.
++	local gradle_build_file="$TERMUX_PKG_SRCDIR/build.gradle"
++	if [ ! -f "$gradle_build_file" ]; then
++		termux_error_exit "termux-am Gradle build file is missing: $gradle_build_file"
++	fi
++	sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }; maven { url "https://maven-central-eu.storage-download.googleapis.com/maven2/" }; mavenCentral()|g' "$gradle_build_file"
++	if ! grep -q 'maven-central.storage-download.googleapis.com/maven2/' "$gradle_build_file"; then
++		termux_error_exit "Failed to install Maven Central mirror fallback in termux-am."
++	fi
++
+ 	sed -i'' -E -e "s|\@TERMUX_PREFIX\@|${TERMUX_PREFIX}|g" "$TERMUX_PKG_SRCDIR/am-libexec-packaged"
+ 	sed -i'' -E -e "s|\@TERMUX_APP_PACKAGE\@|${TERMUX_APP_PACKAGE}|g" "$TERMUX_PKG_SRCDIR/app/src/main/java/com/termux/termuxam/FakeContext.java"
+ }
