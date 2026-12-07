@@ -33,7 +33,34 @@ jobs:
           set -euo pipefail
           git clone --depth 1 https://github.com/robertkirkman/termux-generator.git /tmp/termux-generator
           cd /tmp/termux-generator
-          ./build-termux.sh             --name com.compilingprojects.mobile             --type f-droid             --architectures aarch64             --add openjdk-21,aapt             --disable-bootstrap-second-stage             --disable-terminal             --disable-tasker             --disable-float             --disable-widget             --disable-api             --disable-boot             --disable-styling             --disable-gui             --disable-x11
+          # Java's ALSA bridge needs the core ALSA library, not the optional
+          # ALSA plugin stack. The latter pulls PulseAudio into the bootstrap
+          # and currently fails its sndfile Meson dependency check.
+          mkdir -p plugins/pocket-builder/f-droid-patches/bootstrap-patches
+          mkdir -p plugins/pocket-builder/f-droid-patches/app-patches
+          cat > plugins/pocket-builder/f-droid-patches/bootstrap-patches/openjdk-no-pulseaudio.patch <<'PATCH'
+          --- a/packages/openjdk-21/build.sh
+          +++ b/packages/openjdk-21/build.sh
+          @@ -10 +10 @@
+          -TERMUX_PKG_DEPENDS="ca-certificates-java, libandroid-shmem, libandroid-spawn, libiconv, libjpeg-turbo, zlib, littlecms, alsa-plugins"
+          +TERMUX_PKG_DEPENDS="ca-certificates-java, libandroid-shmem, libandroid-spawn, libiconv, libjpeg-turbo, zlib, littlecms, alsa-lib"
+          PATCH
+          ./build-termux.sh \
+            --plugin pocket-builder \
+            --name com.compilingprojects.mobile \
+            --type f-droid \
+            --architectures aarch64 \
+            --add openjdk-21,aapt \
+            --disable-bootstrap-second-stage \
+            --disable-terminal \
+            --disable-tasker \
+            --disable-float \
+            --disable-widget \
+            --disable-api \
+            --disable-boot \
+            --disable-styling \
+            --disable-gui \
+            --disable-x11
           test -s com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip
           mkdir -p "$GITHUB_WORKSPACE/toolchain-output"
           cp com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip"
