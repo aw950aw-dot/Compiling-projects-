@@ -310,11 +310,9 @@ public final class MainActivity extends Activity {
                 }
                 BuildEngine.Toolchain installed = installToolchainV2(manifest.getParentFile(), config);
                 toolchain = installed;
-                String check = engine.verifyToolchain(installed);
                 runOnUiThread(() -> {
                     toolchainValue.setText("מוכנה: OpenJDK 21 • Gradle 8.11.1 • SDK 35 • ARM64");
                     statusValue.setText("הכלים הותקנו ונבדקו בהרצה");
-                    appendLog("בדיקת runtime עברה: " + check);
                     appendLog("ה-JDK, Gradle ו-aapt2 פועלים מתוך האפליקציה עצמה.");
                     refreshButtons();
                     refreshStorageStatus();
@@ -418,7 +416,7 @@ public final class MainActivity extends Activity {
                     getFilesDir(), jdk, gradle, sdk, gradleHome, new File("/system/bin/sh"));
             validateToolchainV2(installed);
             String check = engine.verifyToolchain(installed);
-            appendLog("בדיקת כלים: " + check);
+            runOnUiThread(() -> appendLog("בדיקת כלים: " + check));
 
             SafeArchive.deleteTree(prefixBackup);
             SafeArchive.deleteTree(toolchainBackup);
