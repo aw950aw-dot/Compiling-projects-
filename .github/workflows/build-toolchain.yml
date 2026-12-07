@@ -38,6 +38,35 @@ jobs:
           # and currently fails its sndfile Meson dependency check.
           mkdir -p plugins/pocket-builder/f-droid-patches/bootstrap-patches
           mkdir -p plugins/pocket-builder/f-droid-patches/app-patches
+          cp "$GITHUB_WORKSPACE/toolchain/patches/termux-am-maven-mirror.patch" \
+            plugins/pocket-builder/f-droid-patches/bootstrap-patches/termux-am-maven-mirror.patch
+
+          # Fail early if the upstream termux-am recipe changed and our patch
+          # no longer applies cleanly. This prevents spending hours compiling
+          # an unpatched package.
+          mkdir -p /tmp/termux-am-patch-test/packages/termux-am
+          curl -fL --retry 5 --retry-all-errors \
+            https://raw.githubusercontent.com/termux/termux-packages/master/packages/termux-am/build.sh \
+            -o /tmp/termux-am-patch-test/packages/termux-am/build.sh
+          (cd /tmp/termux-am-patch-test && patch --dry-run -p1 < \
+            "$GITHUB_WORKSPACE/toolchain/patches/termux-am-maven-mirror.patch")
+
+          # Verify at least one GCS Maven Central mirror serves a dependency
+          # that failed with HTTP 429 in the previous run.
+          MIRROR_OK=0
+          for mirror in \
+            https://maven-central.storage-download.googleapis.com/maven2 \
+            https://maven-central-eu.storage-download.googleapis.com/maven2; do
+            if curl -fL --retry 3 --retry-all-errors \
+              "$mirror/org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.9.20/kotlin-stdlib-jdk8-1.9.20.pom" \
+              -o /tmp/kotlin-stdlib-jdk8-1.9.20.pom; then
+              test -s /tmp/kotlin-stdlib-jdk8-1.9.20.pom
+              MIRROR_OK=1
+              echo "Verified Maven mirror: $mirror"
+              break
+            fi
+          done
+          test "$MIRROR_OK" = "1"
           cat > plugins/pocket-builder/f-droid-patches/bootstrap-patches/openjdk-no-pulseaudio.patch <<'PATCH'
           --- a/packages/openjdk-21/build.sh
           +++ b/packages/openjdk-21/build.sh
