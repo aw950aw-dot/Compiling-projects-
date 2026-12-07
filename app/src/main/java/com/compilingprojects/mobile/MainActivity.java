@@ -298,10 +298,13 @@ public final class MainActivity extends Activity {
         appendLog("ייבוא סביבת Android ARM64 מובנית — ללא אפליקציית Termux.");
         new Thread(() -> {
             File temp = new File(getFilesDir(), "toolchain-importing");
+            File input = new File(getCacheDir(), "toolchain-import.zip");
             try {
-                File input = new File(getCacheDir(), "toolchain-import.zip");
                 copyUri(uri, input, 10L * 1024L * 1024L * 1024L);
                 SafeArchive.extractToolchain(input, temp);
+                // The expanded toolchain is installed into private storage; free
+                // the potentially multi-gigabyte source archive before validation.
+                SafeArchive.deleteTree(input);
                 File manifest = findManifest(temp);
                 if (manifest == null) throw new IOException("לא נמצא builder-toolchain.json בחבילה");
                 JSONObject config = new JSONObject(readText(manifest));
@@ -318,6 +321,7 @@ public final class MainActivity extends Activity {
                     refreshStorageStatus();
                 });
             } catch (Exception e) {
+                SafeArchive.deleteTree(input);
                 SafeArchive.deleteTree(temp);
                 runOnUiThread(() -> {
                     toolchain = null;
