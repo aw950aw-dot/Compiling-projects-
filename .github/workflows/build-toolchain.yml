@@ -38,18 +38,66 @@ jobs:
           # and currently fails its sndfile Meson dependency check.
           mkdir -p plugins/pocket-builder/f-droid-patches/bootstrap-patches
           mkdir -p plugins/pocket-builder/f-droid-patches/app-patches
-          cp "$GITHUB_WORKSPACE/toolchain/patches/termux-am-maven-mirror.patch" \
-            plugins/pocket-builder/f-droid-patches/bootstrap-patches/termux-am-maven-mirror.patch
+          # The generator's current name-change patch still contains an old
+          # TermuxAm source path. Update that context and fold the Maven mirror
+          # fix into the same hunk, so two patches never compete for the same
+          # termux_step_post_get_source() lines.
+          python3 - <<'PY'
+          from pathlib import Path
 
-          # Fail early if the upstream termux-am recipe changed and our patch
-          # no longer applies cleanly. This prevents spending hours compiling
-          # an unpatched package.
+          patch_file = Path("f-droid-patches/bootstrap-patches/name-change-helper.patch")
+          patch_text = patch_file.read_text()
+          old_path = "com/x11/termux/test/termuxam/FakeContext.java"
+          new_path = "com/termux/termuxam/FakeContext.java"
+          if old_path in patch_text:
+              patch_text = patch_text.replace(old_path, new_path, 1)
+          elif new_path not in patch_text:
+              raise SystemExit("Unexpected TermuxAm FakeContext path in upstream patch")
+
+          insertion_point = '+\tmigrate_termux_folder_tree "$TERMUX_PKG_SRCDIR" "$TERMUX_APP__PACKAGE_NAME"\n'
+          if patch_text.count(insertion_point) != 1:
+              raise SystemExit("Unexpected TermuxAm name-change patch hunk; refusing an unsafe edit")
+          mirror_lines = (
+              '+\t# Prefer Google-hosted Maven Central mirrors to avoid HTTP 429 throttling.\n'
+              '+\tlocal gradle_build_file="$TERMUX_PKG_SRCDIR/build.gradle"\n'
+              '+\tif [[ ! -f "$gradle_build_file" ]]; then\n'
+              '+\t\ttermux_error_exit "termux-am Gradle build file is missing: $gradle_build_file"\n'
+              '+\tfi\n'
+              '+\tsed -i \'s|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }; maven { url "https://maven-central-eu.storage-download.googleapis.com/maven2/" }; mavenCentral()|g\' "$gradle_build_file"\n'
+              '+\tif ! grep -q \'maven-central.storage-download.googleapis.com/maven2/\' "$gradle_build_file"; then\n'
+              '+\t\ttermux_error_exit "Failed to install Maven Central mirror fallback in termux-am."\n'
+              '+\tfi\n'
+          )
+          patch_text = patch_text.replace(insertion_point, insertion_point + mirror_lines, 1)
+
+          old_hunk = "@@ -13,6 +13,9 @@"
+          new_hunk = "@@ -13,6 +13,18 @@"
+          if patch_text.count(old_hunk) != 1:
+              raise SystemExit("Unexpected TermuxAm patch hunk size; refusing an unsafe edit")
+          patch_file.write_text(patch_text.replace(old_hunk, new_hunk, 1))
+          print("Updated TermuxAm path and merged Maven mirror fallback into the upstream patch.")
+          PY
+
+          # Test the exact combined hunk against the current upstream source
+          # before launching the long ARM64 bootstrap build.
           mkdir -p /tmp/termux-am-patch-test/packages/termux-am
           curl -fL --retry 5 --retry-all-errors \
             https://raw.githubusercontent.com/termux/termux-packages/master/packages/termux-am/build.sh \
             -o /tmp/termux-am-patch-test/packages/termux-am/build.sh
-          (cd /tmp/termux-am-patch-test && patch --dry-run -p1 < \
-            "$GITHUB_WORKSPACE/toolchain/patches/termux-am-maven-mirror.patch")
+          python3 - <<'PY'
+          from pathlib import Path
+
+          text = Path("f-droid-patches/bootstrap-patches/name-change-helper.patch").read_text()
+          start = text.index("--- a/packages/termux-am/build.sh\\n")
+          end = text.find("\\ndiff --git ", start)
+          if end < 0:
+              end = len(text)
+          hunk = text[start:end].strip() + "\\n"
+          Path("/tmp/termux-am-only.patch").write_text(hunk)
+          PY
+          (cd /tmp/termux-am-patch-test && patch -p1 < /tmp/termux-am-only.patch)
+          grep -q 'maven-central.storage-download.googleapis.com/maven2/' \
+            /tmp/termux-am-patch-test/packages/termux-am/build.sh
 
           # Verify at least one GCS Maven Central mirror serves a dependency
           # that failed with HTTP 429 in the previous run.
