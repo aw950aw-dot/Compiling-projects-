@@ -47,10 +47,15 @@ final class BuildEngine {
         if (Build.VERSION.SDK_INT < 26) throw new IOException("נדרש Android 8.0 ומעלה");
         File javaExecutable = new File(tools.jdk, "bin/java");
         File gradleScript = new File(tools.gradle, "bin/gradle");
-        File androidJar = findFirst(tools.sdk, "android.jar");
-        File aapt2 = findFirst(tools.sdk, "aapt2");
-        if (!javaExecutable.isFile() || !gradleScript.isFile() || androidJar == null || aapt2 == null) {
-            throw new IOException("חסרים רכיבי JDK / Gradle / Android SDK או Build Tools בחבילת הכלים");
+        File androidJar = new File(tools.sdk, "platforms/android-35/android.jar");
+        File aapt2 = new File(tools.sdk, "build-tools/35.0.0/aapt2");
+        if (!javaExecutable.isFile() || !javaExecutable.canExecute()
+                || !gradleScript.isFile() || !androidJar.isFile()
+                || !aapt2.isFile() || !aapt2.canExecute()) {
+            throw new IOException("חסרים רכיבים ברי-הרצה: JDK/Gradle/Android platform 35/ARM64 aapt2");
+        }
+        if (!tools.gradleUserHome.isDirectory()) {
+            throw new IOException("חסר מטמון Gradle המקומי. לא ניתן לבנות אופליין בלי מטמון תלויות.");
         }
         if (!outputDir.exists() && !outputDir.mkdirs()) throw new IOException("לא ניתן ליצור תיקיית פלט");
 
@@ -65,8 +70,9 @@ final class BuildEngine {
         command.add("--no-daemon");
         command.add("--console=plain");
         command.add("--stacktrace");
-        command.add("--max-workers=2");
+        command.add("--max-workers=1");
         command.add("-Dorg.gradle.jvmargs=-Xmx768m -XX:MaxMetaspaceSize=384m -Dfile.encoding=UTF-8");
+        command.add("-Pkotlin.compiler.execution.strategy=in-process");
         command.add("-Pandroid.aapt2FromMavenOverride=" + aapt2.getAbsolutePath());
         command.add("-I");
         command.add(initScript.getAbsolutePath());
@@ -76,15 +82,27 @@ final class BuildEngine {
         builder.directory(project);
         builder.redirectErrorStream(true);
         java.util.Map<String, String> env = builder.environment();
+        File prefix = new File(tools.root, "usr");
+        File tmp = new File(tools.root, "tmp");
+        File home = new File(tools.root, "build-home");
+        if (!home.exists() && !home.mkdirs()) throw new IOException("לא ניתן ליצור HOME לסביבת הבנייה");
         env.put("JAVA_HOME", tools.jdk.getAbsolutePath());
         env.put("ANDROID_HOME", tools.sdk.getAbsolutePath());
         env.put("ANDROID_SDK_ROOT", tools.sdk.getAbsolutePath());
         env.put("GRADLE_USER_HOME", tools.gradleUserHome.getAbsolutePath());
-        env.put("HOME", tools.root.getAbsolutePath());
-        env.put("TMPDIR", new File(tools.root, "tmp").getAbsolutePath());
-        env.put("PATH", new File(tools.jdk, "bin").getAbsolutePath() + ":"
+        env.put("HOME", home.getAbsolutePath());
+        env.put("PREFIX", prefix.getAbsolutePath());
+        env.put("TERMUX_PREFIX", prefix.getAbsolutePath());
+        env.put("TMPDIR", tmp.getAbsolutePath());
+        env.put("PATH", new File(prefix, "bin").getAbsolutePath() + ":"
+                + new File(tools.jdk, "bin").getAbsolutePath() + ":"
                 + new File(tools.gradle, "bin").getAbsolutePath() + ":/system/bin");
-        File tmp = new File(tools.root, "tmp");
+        String oldLdPath = env.get("LD_LIBRARY_PATH");
+        String libPath = new File(prefix, "lib").getAbsolutePath() + ":"
+                + new File(tools.jdk, "lib").getAbsolutePath() + ":"
+                + new File(tools.jdk, "lib/server").getAbsolutePath();
+        if (oldLdPath != null && !oldLdPath.isEmpty()) libPath += ":" + oldLdPath;
+        env.put("LD_LIBRARY_PATH", libPath);
         if (!tmp.exists() && !tmp.mkdirs()) throw new IOException("לא ניתן ליצור תיקיית זמניים לכלים");
 
         File logFile = new File(outputDir, "build.log");
@@ -120,6 +138,74 @@ final class BuildEngine {
             apk = finalApk;
         }
         return new Result(exit, apk, logFile, diagnosis);
+    }
+
+
+    String verifyToolchain(Toolchain tools) throws Exception {
+        File prefix = new File(tools.root, "usr");
+        File tmp = new File(tools.root, "tmp");
+        File home = new File(tools.root, "build-home");
+        if (!tmp.exists() && !tmp.mkdirs()) throw new IOException("לא ניתן ליצור תיקיית זמניים");
+        if (!home.exists() && !home.mkdirs()) throw new IOException("לא ניתן ליצור HOME לסביבת הבנייה");
+        java.util.Map<String, String> env = new java.util.HashMap<>();
+        env.put("JAVA_HOME", tools.jdk.getAbsolutePath());
+        env.put("ANDROID_HOME", tools.sdk.getAbsolutePath());
+        env.put("ANDROID_SDK_ROOT", tools.sdk.getAbsolutePath());
+        env.put("GRADLE_USER_HOME", tools.gradleUserHome.getAbsolutePath());
+        env.put("HOME", home.getAbsolutePath());
+        env.put("PREFIX", prefix.getAbsolutePath());
+        env.put("TERMUX_PREFIX", prefix.getAbsolutePath());
+        env.put("TMPDIR", tmp.getAbsolutePath());
+        env.put("PATH", new File(prefix, "bin").getAbsolutePath() + ":"
+                + new File(tools.jdk, "bin").getAbsolutePath() + ":"
+                + new File(tools.gradle, "bin").getAbsolutePath() + ":/system/bin");
+        env.put("LD_LIBRARY_PATH", new File(prefix, "lib").getAbsolutePath() + ":"
+                + new File(tools.jdk, "lib").getAbsolutePath() + ":"
+                + new File(tools.jdk, "lib/server").getAbsolutePath());
+
+        String javaOutput = runCheck(new String[]{new File(tools.jdk, "bin/java").getAbsolutePath(), "-version"}, env, 60);
+        if (!javaOutput.toLowerCase().contains("openjdk")) {
+            throw new IOException("בדיקת Java נכשלה: " + javaOutput);
+        }
+        String aaptOutput = runCheck(new String[]{new File(tools.sdk, "build-tools/35.0.0/aapt2").getAbsolutePath(), "version"}, env, 60);
+        String gradleOutput = runCheck(new String[]{"/system/bin/sh",
+                new File(tools.gradle, "bin/gradle").getAbsolutePath(), "--version"}, env, 120);
+        if (!gradleOutput.contains("Gradle 8.11.1")) {
+            throw new IOException("גרסת Gradle לא צפויה. נדרשת 8.11.1. פלט: " + gradleOutput);
+        }
+        return "Java, ARM64 aapt2 ו-Gradle 8.11.1 הופעלו בהצלחה. " + aaptOutput.trim();
+    }
+
+    private static String runCheck(String[] command, java.util.Map<String, String> environment,
+                                   int timeoutSeconds) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder(command);
+        builder.redirectErrorStream(true);
+        builder.environment().putAll(environment);
+        Process process = builder.start();
+        StringBuilder output = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (BufferedReader stream = new BufferedReader(new InputStreamReader(
+                    process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = stream.readLine()) != null) {
+                    if (output.length() < 16000) output.append(line).append('\n');
+                }
+            } catch (IOException ignored) {}
+        }, "toolchain-check-reader");
+        reader.start();
+        boolean finished = process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
+        if (!finished) {
+            process.destroyForcibly();
+            reader.join(2000);
+            throw new IOException("בדיקת כלי הסתיימה בזמן: " + command[0]);
+        }
+        reader.join(2000);
+        String log = output.toString();
+        if (process.exitValue() != 0) {
+            throw new IOException("הפעלת כלי נכשלה (exit " + process.exitValue() + "): "
+                    + command[0] + "\n" + log);
+        }
+        return log;
     }
 
     void cancel() {
