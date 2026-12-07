@@ -372,6 +372,7 @@ public final class MainActivity extends Activity {
         copyDirectory(prefixSource, prefixStaging);
         restoreBootstrapSymlinks(prefixStaging);
         markExecutableTree(prefixStaging);
+        markExecutableTree(sdkSource);
         File stagedJava = new File(prefixStaging, "lib/jvm/java-21-openjdk/bin/java");
         File stagedAapt = new File(prefixStaging, "bin/aapt2");
         if (!stagedJava.isFile() || !stagedJava.canExecute() || !stagedAapt.isFile() || !stagedAapt.canExecute()) {
@@ -560,7 +561,14 @@ public final class MainActivity extends Activity {
         File[] files = directory == null ? null : directory.listFiles();
         if (files == null) return;
         for (File file : files) {
-            if (file.isDirectory()) {
+            // Do not recurse through directory symlinks: they can point outside
+            // the extracted root or form cycles. File symlinks to ELF executables
+            // are safe to mark because setExecutable applies to their target.
+            boolean symbolicLink = java.nio.file.Files.isSymbolicLink(file.toPath());
+            if (symbolicLink && file.isDirectory()) {
+                continue;
+            }
+            if (!symbolicLink && file.isDirectory()) {
                 markExecutableTree(file);
             } else if (isExecutableFile(file)) {
                 //noinspection ResultOfMethodCallIgnored
