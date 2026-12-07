@@ -1,0 +1,223 @@
+name: Build standalone ARM64 offline toolchain
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - ".github/workflows/build-toolchain.yml"
+      - "toolchain/**"
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout application source
+        uses: actions/checkout@v4
+
+      - name: Install host build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             git curl wget unzip zip xz-utils jq python3 file patch             build-essential cmake ninja-build pkg-config             lib32stdc++6 lib32z1 zlib1g-dev             openjdk-17-jdk docker.io
+          sudo systemctl start docker
+          docker version
+          java -version
+
+      - name: Build custom-prefix Termux bootstrap (no Termux app)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/robertkirkman/termux-generator.git /tmp/termux-generator
+          cd /tmp/termux-generator
+          ./build-termux.sh             --name com.compilingprojects.mobile             --type f-droid             --architectures aarch64             --add openjdk-21,aapt             --disable-bootstrap-second-stage             --disable-terminal             --disable-tasker             --disable-float             --disable-widget             --disable-api             --disable-boot             --disable-styling             --disable-gui             --disable-x11
+          test -s com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip
+          mkdir -p "$GITHUB_WORKSPACE/toolchain-output"
+          cp com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip"
+
+      - name: Download Android platform and Gradle distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain-output/android-sdk toolchain-output/gradle
+          mkdir -p /tmp/android-cmdline
+          curl -fL --retry 5 --retry-all-errors             https://dl.google.com/android/repository/commandlinetools-linux-9123335_latest.zip             -o /tmp/android-cmdline.zip
+          unzip -q /tmp/android-cmdline.zip -d /tmp/android-cmdline
+          mkdir -p /tmp/android-sdk/cmdline-tools/latest
+          cp -a /tmp/android-cmdline/cmdline-tools/. /tmp/android-sdk/cmdline-tools/latest/
+          yes | /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk --licenses
+          /tmp/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/tmp/android-sdk "platforms;android-35"
+          cp -a /tmp/android-sdk/platforms toolchain-output/android-sdk/
+          mkdir -p toolchain-output/android-sdk/build-tools/35.0.0
+          cat > toolchain-output/android-sdk/build-tools/35.0.0/source.properties <<'EOF'
+          Pkg.Desc=Android SDK Build-Tools 35
+          Pkg.UserSrc=false
+          Pkg.Revision=35.0.0
+          EOF
+          curl -fL --retry 5 --retry-all-errors             https://services.gradle.org/distributions/gradle-8.11.1-bin.zip             -o /tmp/gradle-8.11.1-bin.zip
+          unzip -q /tmp/gradle-8.11.1-bin.zip -d toolchain-output/gradle
+          test -s toolchain-output/android-sdk/platforms/android-35/android.jar
+          test -x /tmp/termux-generator/termux-packages-main/output/aapt2_*.deb || true
+
+      - name: Prepare ARM64 Android aapt2 in the SDK layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bootstrap-prefix
+          unzip -q toolchain-output/bootstrap-aarch64.zip -d /tmp/bootstrap-prefix
+          test -s /tmp/bootstrap-prefix/bin/aapt2
+          cp /tmp/bootstrap-prefix/bin/aapt2 toolchain-output/android-sdk/build-tools/35.0.0/aapt2
+          chmod 755 toolchain-output/android-sdk/build-tools/35.0.0/aapt2
+          file toolchain-output/android-sdk/build-tools/35.0.0/aapt2
+          readelf -h toolchain-output/android-sdk/build-tools/35.0.0/aapt2 | grep -E 'Class:|Machine:'
+
+      - name: Warm Gradle cache for the supported Android project baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain-output/gradle-user-home /tmp/prewarm/app/src/main/java/com/example/prewarm
+          cat > /tmp/prewarm/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "OfflinePrewarm"
+          include(":app")
+          EOF
+          cat > /tmp/prewarm/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+          cat > /tmp/prewarm/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          org.gradle.parallel=false
+          android.useAndroidX=true
+          EOF
+          cat > /tmp/prewarm/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.example.prewarm'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.prewarm'
+                  minSdk 26
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.15.0'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+              implementation 'androidx.constraintlayout:constraintlayout:2.2.0'
+          }
+          EOF
+          cat > /tmp/prewarm/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:label="Offline prewarm">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > /tmp/prewarm/app/src/main/java/com/example/prewarm/MainActivity.kt <<'EOF'
+          package com.example.prewarm
+          import android.app.Activity
+          import android.os.Bundle
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+              }
+          }
+          EOF
+          export ANDROID_HOME="$GITHUB_WORKSPACE/toolchain-output/android-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export GRADLE_USER_HOME="$GITHUB_WORKSPACE/toolchain-output/gradle-user-home"
+          toolchain-output/gradle/gradle-8.11.1/bin/gradle             -p /tmp/prewarm --no-daemon --stacktrace :app:assembleDebug
+          test -s /tmp/prewarm/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Create bundle manifest and verify its contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain-output/usr
+          unzip -q toolchain-output/bootstrap-aarch64.zip -d toolchain-output/usr
+          rm toolchain-output/bootstrap-aarch64.zip
+          test -s toolchain-output/usr/lib/jvm/java-21-openjdk/bin/java
+          test -s toolchain-output/usr/bin/aapt2
+          test -s toolchain-output/android-sdk/platforms/android-35/android.jar
+          test -s toolchain-output/android-sdk/build-tools/35.0.0/aapt2
+          cat > toolchain-output/builder-toolchain.json <<'EOF'
+          {
+            "formatVersion": 2,
+            "architecture": "aarch64",
+            "appPackage": "com.compilingprojects.mobile",
+            "prefixRelative": "usr",
+            "jdkHome": "usr/lib/jvm/java-21-openjdk",
+            "gradleHome": "gradle/gradle-8.11.1",
+            "androidSdk": "android-sdk",
+            "gradleUserHome": "gradle-user-home",
+            "aapt2Path": "usr/bin/aapt2",
+            "androidPlatform": "android-35",
+            "gradleVersion": "8.11.1",
+            "androidGradlePlugin": "8.7.3",
+            "kotlinPlugin": "2.0.21"
+          }
+          EOF
+          cat > toolchain-output/TOOLCHAIN-INFO.txt <<'EOF'
+          Pocket APK Builder standalone offline toolchain
+          Target ABI: Android ARM64 / aarch64
+          App package prefix: com.compilingprojects.mobile
+          JDK: OpenJDK 21 (Termux Android/bionic build)
+          Gradle: 8.11.1
+          Android platform: android-35 (android.jar)
+          Android Gradle Plugin cache: 8.7.3
+          Kotlin Android plugin cache: 2.0.21
+          Native aapt2: Termux Android/aarch64 build
+          
+          This bundle contains no Termux application APK and requires no Termux app.
+          Gradle dependencies not preloaded in this bundle must be included in a
+          project's local cache or the project build will correctly fail in offline mode.
+          NDK/CMake native projects are not part of this first supported baseline.
+          EOF
+          (cd toolchain-output && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          mkdir -p dist
+          cd toolchain-output
+          zip -qr -9 ../dist/pocket-apk-builder-toolchain-arm64.zip .
+          cd ..
+          sha256sum dist/pocket-apk-builder-toolchain-arm64.zip | tee dist/SHA256.txt
+          unzip -t dist/pocket-apk-builder-toolchain-arm64.zip
+          unzip -l dist/pocket-apk-builder-toolchain-arm64.zip | tail -5
+          du -h dist/pocket-apk-builder-toolchain-arm64.zip
+
+      - name: Upload standalone offline toolchain
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-apk-builder-offline-arm64-toolchain
+          path: |
+            dist/pocket-apk-builder-toolchain-arm64.zip
+            dist/SHA256.txt
+          if-no-files-found: error
+          retention-days: 30
