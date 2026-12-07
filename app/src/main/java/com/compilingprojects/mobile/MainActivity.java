@@ -294,54 +294,213 @@ public final class MainActivity extends Activity {
     }
 
     private void importToolchain(Uri uri) {
-        statusValue.setText("מייבא חבילת כלים…");
-        appendLog("ייבוא חבילת סביבת קומפילציה.");
+        statusValue.setText("מייבא חבילת כלים עצמאית…");
+        appendLog("ייבוא סביבת Android ARM64 מובנית — ללא אפליקציית Termux.");
         new Thread(() -> {
+            File temp = new File(getFilesDir(), "toolchain-importing");
             try {
                 File input = new File(getCacheDir(), "toolchain-import.zip");
                 copyUri(uri, input, 10L * 1024L * 1024L * 1024L);
-                File temp = new File(getFilesDir(), "toolchain-importing");
                 SafeArchive.extractToolchain(input, temp);
                 File manifest = findManifest(temp);
                 if (manifest == null) throw new IOException("לא נמצא builder-toolchain.json בחבילה");
                 JSONObject config = new JSONObject(readText(manifest));
-                File root = manifest.getParentFile();
-                File jdk = safeChild(root, config.optString("jdkHome", "jdk"));
-                File gradle = safeChild(root, config.optString("gradleHome", "gradle"));
-                File sdk = safeChild(root, config.optString("androidSdk", "android-sdk"));
-                File gradleHome = safeChild(root, config.optString("gradleUserHome", "gradle-user-home"));
-                markExecutables(root, jdk, gradle, sdk);
-                validateToolchain(jdk, gradle, sdk, gradleHome);
-                SafeArchive.deleteTree(toolchainRoot);
-                if (!root.renameTo(toolchainRoot)) {
-                    copyDirectory(root, toolchainRoot);
-                    SafeArchive.deleteTree(temp);
-                } else {
-                    SafeArchive.deleteTree(temp);
+                if (config.optInt("formatVersion", 1) != 2) {
+                    throw new IOException("גרסת חבילת הכלים ישנה. נדרשת חבילת ARM64 עצמאית בפורמט 2.");
                 }
-                toolchain = new BuildEngine.Toolchain(toolchainRoot,
-                        new File(toolchainRoot, config.optString("jdkHome", "jdk")),
-                        new File(toolchainRoot, config.optString("gradleHome", "gradle")),
-                        new File(toolchainRoot, config.optString("androidSdk", "android-sdk")),
-                        new File(toolchainRoot, config.optString("gradleUserHome", "gradle-user-home")),
-                        new File("/system/bin/sh"));
-                markExecutables(toolchainRoot, toolchain.jdk, toolchain.gradle, toolchain.sdk);
-                validateToolchain(toolchain.jdk, toolchain.gradle, toolchain.sdk, toolchain.gradleUserHome);
+                BuildEngine.Toolchain installed = installToolchainV2(manifest.getParentFile(), config);
+                toolchain = installed;
+                String check = engine.verifyToolchain(installed);
                 runOnUiThread(() -> {
-                    toolchainValue.setText("חבילת כלים אותרה: JDK + Gradle + Android SDK");
-                    statusValue.setText("סביבת הכלים הותקנה");
-                    appendLog("סביבת הכלים הועתקה לאחסון הפנימי ונבדקה מבנית.");
+                    toolchainValue.setText("מוכנה: OpenJDK 21 • Gradle 8.11.1 • SDK 35 • ARM64");
+                    statusValue.setText("הכלים הותקנו ונבדקו בהרצה");
+                    appendLog("בדיקת runtime עברה: " + check);
+                    appendLog("ה-JDK, Gradle ו-aapt2 פועלים מתוך האפליקציה עצמה.");
                     refreshButtons();
+                    refreshStorageStatus();
                 });
             } catch (Exception e) {
+                SafeArchive.deleteTree(temp);
                 runOnUiThread(() -> {
-                    statusValue.setText("ייבוא חבילת הכלים נכשל");
-                    appendLog("שגיאה בחבילת כלים: " + e.getMessage());
+                    toolchain = null;
+                    statusValue.setText("ייבוא/בדיקת חבילת הכלים נכשלו");
+                    appendLog("TOOLCHAIN ERROR: " + e.getClass().getSimpleName() + ": " + safeMessage(e));
                     refreshButtons();
-                    dialog("חבילת הכלים אינה תקינה", safeMessage(e));
+                    dialog("חבילת הכלים אינה מוכנה", safeMessage(e));
                 });
             }
         }, "toolchain-import").start();
+    }
+
+    private BuildEngine.Toolchain installToolchainV2(File bundleRoot, JSONObject config) throws Exception {
+        String expectedPackage = getPackageName();
+        if (!expectedPackage.equals(config.optString("appPackage", ""))) {
+            throw new IOException("חבילת הכלים נבנתה לאפליקציה אחרת. נדרש appPackage=" + expectedPackage);
+        }
+        if (!"aarch64".equals(config.optString("architecture", ""))) {
+            throw new IOException("חבילת הכלים אינה מיועדת למעבד ARM64/aarch64.");
+        }
+
+        String prefixRelative = config.optString("prefixRelative", "usr");
+        File prefixSource = safeChild(bundleRoot, prefixRelative);
+        File gradleSource = safeChild(bundleRoot, config.optString("gradleHome", "gradle/gradle-8.11.1"));
+        File sdkSource = safeChild(bundleRoot, config.optString("androidSdk", "android-sdk"));
+        File cacheSource = safeChild(bundleRoot, config.optString("gradleUserHome", "gradle-user-home"));
+        if (!prefixSource.isDirectory() || !gradleSource.isDirectory()
+                || !sdkSource.isDirectory() || !cacheSource.isDirectory()) {
+            throw new IOException("חסרה אחת מתיקיות ה-runtime, Gradle, Android SDK או מטמון התלויות.");
+        }
+        if (!new File(prefixSource, "lib/jvm/java-21-openjdk/bin/java").isFile()) {
+            throw new IOException("לא נמצא OpenJDK 21 מותאם Android בתוך ה-bootstrap.");
+        }
+        if (!new File(prefixSource, "bin/aapt2").isFile()) {
+            throw new IOException("לא נמצא aapt2 מותאם Android/ARM64 בתוך ה-bootstrap.");
+        }
+        if (!new File(sdkSource, "platforms/android-35/android.jar").isFile()
+                || !new File(sdkSource, "build-tools/35.0.0/aapt2").isFile()) {
+            throw new IOException("חסרים Android platform 35 או aapt2 במבנה ה-SDK.");
+        }
+
+        File prefixStaging = new File(getFilesDir(), "usr-staging");
+        File toolchainStaging = new File(getFilesDir(), "toolchain-staging");
+        File prefixTarget = new File(getFilesDir(), "usr");
+        File prefixBackup = new File(getFilesDir(), "usr-previous");
+        File toolchainBackup = new File(getFilesDir(), "toolchain-previous");
+        SafeArchive.deleteTree(prefixStaging);
+        SafeArchive.deleteTree(toolchainStaging);
+        SafeArchive.deleteTree(prefixBackup);
+        SafeArchive.deleteTree(toolchainBackup);
+
+        copyDirectory(prefixSource, prefixStaging);
+        restoreBootstrapSymlinks(prefixStaging);
+        markExecutableTree(prefixStaging);
+        File stagedJava = new File(prefixStaging, "lib/jvm/java-21-openjdk/bin/java");
+        File stagedAapt = new File(prefixStaging, "bin/aapt2");
+        if (!stagedJava.isFile() || !stagedJava.canExecute() || !stagedAapt.isFile() || !stagedAapt.canExecute()) {
+            throw new IOException("שחזור הרשאות/קישורים נכשל: Java או aapt2 אינם ניתנים להרצה.");
+        }
+
+        // The Termux-derived binaries have an install prefix compiled into them.
+        // It must live at /data/data/<this-app-id>/files/usr, not in an arbitrary subfolder.
+        SafeArchive.deleteTree(prefixSource);
+        if (!bundleRoot.renameTo(toolchainStaging)) {
+            copyDirectory(bundleRoot, toolchainStaging);
+            SafeArchive.deleteTree(bundleRoot);
+        }
+
+        boolean hadPrefix = prefixTarget.exists();
+        boolean hadToolchain = toolchainRoot.exists();
+        if (hadPrefix && !prefixTarget.renameTo(prefixBackup)) {
+            throw new IOException("לא ניתן לגבות את סביבת הכלים הקיימת.");
+        }
+        if (hadToolchain && !toolchainRoot.renameTo(toolchainBackup)) {
+            if (hadPrefix) prefixBackup.renameTo(prefixTarget);
+            throw new IOException("לא ניתן לגבות את חבילת הכלים הקיימת.");
+        }
+
+        boolean newToolchainInstalled = false;
+        boolean newPrefixInstalled = false;
+        try {
+            if (!toolchainStaging.renameTo(toolchainRoot)) {
+                throw new IOException("לא ניתן להתקין את תיקיית הכלים החדשה.");
+            }
+            newToolchainInstalled = true;
+            if (!prefixStaging.renameTo(prefixTarget)) {
+                throw new IOException("לא ניתן להתקין את Android runtime בתיקיית האפליקציה.");
+            }
+            newPrefixInstalled = true;
+
+            File jdk = new File(prefixTarget, "lib/jvm/java-21-openjdk");
+            File gradle = safeChild(toolchainRoot, config.optString("gradleHome", "gradle/gradle-8.11.1"));
+            File sdk = safeChild(toolchainRoot, config.optString("androidSdk", "android-sdk"));
+            File gradleHome = safeChild(toolchainRoot, config.optString("gradleUserHome", "gradle-user-home"));
+            BuildEngine.Toolchain installed = new BuildEngine.Toolchain(
+                    getFilesDir(), jdk, gradle, sdk, gradleHome, new File("/system/bin/sh"));
+            validateToolchainV2(installed);
+            String check = engine.verifyToolchain(installed);
+            appendLog("בדיקת כלים: " + check);
+
+            SafeArchive.deleteTree(prefixBackup);
+            SafeArchive.deleteTree(toolchainBackup);
+            SafeArchive.deleteTree(toolchainStaging);
+            return installed;
+        } catch (Exception e) {
+            if (newPrefixInstalled) SafeArchive.deleteTree(prefixTarget);
+            if (newToolchainInstalled) SafeArchive.deleteTree(toolchainRoot);
+            if (hadToolchain && toolchainBackup.exists()) toolchainBackup.renameTo(toolchainRoot);
+            if (hadPrefix && prefixBackup.exists()) prefixBackup.renameTo(prefixTarget);
+            throw e;
+        } finally {
+            SafeArchive.deleteTree(prefixStaging);
+            SafeArchive.deleteTree(toolchainStaging);
+        }
+    }
+
+    private void validateToolchainV2(BuildEngine.Toolchain tools) throws IOException {
+        File java = new File(tools.jdk, "bin/java");
+        File gradle = new File(tools.gradle, "bin/gradle");
+        File androidJar = new File(tools.sdk, "platforms/android-35/android.jar");
+        File aapt2 = new File(tools.sdk, "build-tools/35.0.0/aapt2");
+        if (!java.isFile() || !java.canExecute()) throw new IOException("OpenJDK 21 חסר או לא ניתן להרצה.");
+        if (!gradle.isFile()) throw new IOException("Gradle 8.11.1 חסר.");
+        if (!androidJar.isFile()) throw new IOException("android.jar של API 35 חסר.");
+        if (!aapt2.isFile() || !aapt2.canExecute()) throw new IOException("aapt2 ל-Android ARM64 חסר או אינו ניתן להרצה.");
+        if (!tools.gradleUserHome.isDirectory()) throw new IOException("מטמון Gradle אופליין חסר.");
+    }
+
+    private void restoreBootstrapSymlinks(File prefix) throws IOException {
+        File links = new File(prefix, "SYMLINKS.txt");
+        if (!links.isFile()) throw new IOException("קובץ SYMLINKS.txt חסר ב-bootstrap של Termux.");
+        String expectedAbsolutePrefix = "/data/data/" + getPackageName() + "/files/usr";
+        java.nio.file.Path prefixPath = prefix.toPath().toAbsolutePath().normalize();
+
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new FileInputStream(links), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                int separator = line.indexOf('←');
+                if (separator <= 0 || separator == line.length() - 1) {
+                    throw new IOException("רשומת קישור לא תקינה ב-SYMLINKS.txt.");
+                }
+                String target = line.substring(0, separator);
+                String link = line.substring(separator + 1);
+                java.nio.file.Path relativeLink = java.nio.file.Paths.get(link).normalize();
+                if (relativeLink.isAbsolute()) throw new IOException("קישור מוחלט אסור בחבילת הכלים.");
+                java.nio.file.Path linkPath = prefixPath.resolve(relativeLink).normalize();
+                if (!linkPath.startsWith(prefixPath) || linkPath.equals(prefixPath)) {
+                    throw new IOException("קישור חורג מתיקיית ה-runtime.");
+                }
+
+                java.nio.file.Path targetPath = java.nio.file.Paths.get(target);
+                if (targetPath.isAbsolute()) {
+                    String absoluteTarget = targetPath.normalize().toString();
+                    boolean insideAppPrefix = absoluteTarget.equals(expectedAbsolutePrefix)
+                            || absoluteTarget.startsWith(expectedAbsolutePrefix + File.separator);
+                    boolean androidSystemTarget = absoluteTarget.startsWith("/system/")
+                            || absoluteTarget.startsWith("/apex/")
+                            || absoluteTarget.startsWith("/vendor/")
+                            || absoluteTarget.startsWith("/proc/")
+                            || absoluteTarget.startsWith("/dev/");
+                    if (!insideAppPrefix && !androidSystemTarget) {
+                        throw new IOException("קישור מוחלט ליעד לא מורשה: " + absoluteTarget);
+                    }
+                } else {
+                    java.nio.file.Path normalizedTarget = linkPath.getParent().resolve(targetPath).normalize();
+                    if (!normalizedTarget.startsWith(prefixPath)) {
+                        throw new IOException("יעד קישור חורג מתיקיית ה-runtime.");
+                    }
+                }
+
+                File parent = linkPath.getParent().toFile();
+                if (!parent.exists() && !parent.mkdirs()) throw new IOException("לא ניתן ליצור תיקיית קישור.");
+                java.nio.file.Files.deleteIfExists(linkPath);
+                java.nio.file.Files.createSymbolicLink(linkPath, targetPath);
+            }
+        }
+        // The metadata file is no longer needed after the symbolic links are restored.
+        //noinspection ResultOfMethodCallIgnored
+        links.delete();
     }
 
     private File findManifest(File root) {
@@ -454,16 +613,26 @@ public final class MainActivity extends Activity {
         try {
             JSONObject config = new JSONObject(readText(manifest));
             File root = manifest.getParentFile();
-            File jdk = new File(root, config.optString("jdkHome", "jdk"));
-            File gradle = new File(root, config.optString("gradleHome", "gradle"));
-            File sdk = new File(root, config.optString("androidSdk", "android-sdk"));
-            File gh = new File(root, config.optString("gradleUserHome", "gradle-user-home"));
-            validateToolchain(jdk, gradle, sdk, gh);
-            toolchain = new BuildEngine.Toolchain(root, jdk, gradle, sdk, gh, new File("/system/bin/sh"));
-            toolchainValue.setText("מוכנה: JDK + Gradle + Android SDK");
+            if (config.optInt("formatVersion", 1) == 2) {
+                if (!getPackageName().equals(config.optString("appPackage", ""))) {
+                    throw new IOException("ה-bootstrap שייך למזהה אפליקציה אחר.");
+                }
+                File prefix = new File(getFilesDir(), "usr");
+                File jdk = new File(prefix, "lib/jvm/java-21-openjdk");
+                File gradle = safeChild(root, config.optString("gradleHome", "gradle/gradle-8.11.1"));
+                File sdk = safeChild(root, config.optString("androidSdk", "android-sdk"));
+                File gh = safeChild(root, config.optString("gradleUserHome", "gradle-user-home"));
+                BuildEngine.Toolchain installed = new BuildEngine.Toolchain(getFilesDir(), jdk, gradle, sdk, gh, new File("/system/bin/sh"));
+                validateToolchainV2(installed);
+                toolchain = installed;
+                toolchainValue.setText("מוכנה: OpenJDK 21 • Gradle 8.11.1 • SDK 35 • ARM64");
+            } else {
+                toolchain = null;
+                toolchainValue.setText("חבילת הכלים הישנה אינה נתמכת. יש לייבא חבילת ARM64 עצמאית.");
+            }
         } catch (Exception e) {
             toolchain = null;
-            toolchainValue.setText("חבילת הכלים קיימת אך אינה שלמה: " + e.getMessage());
+            toolchainValue.setText("חבילת הכלים אינה שלמה: " + e.getMessage());
         }
     }
 
