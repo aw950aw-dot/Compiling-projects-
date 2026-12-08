@@ -138,9 +138,60 @@ jobs:
             --disable-styling \
             --disable-gui \
             --disable-x11
-          test -s com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip
-          mkdir -p "$GITHUB_WORKSPACE/toolchain-output"
-          cp com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip"
+          # Current termux-generator emits .tar.xz; older revisions emitted .zip.
+          # Normalize either archive format into a ZIP rooted at the Android/Termux usr prefix.
+          mkdir -p "$GITHUB_WORKSPACE/toolchain-output" /tmp/bootstrap-extract
+          bootstrap_archive=""
+          for candidate in \
+            "$PWD/com.compilingprojects.mobile-f-droid-bootstrap-aarch64.zip" \
+            "$PWD/com.compilingprojects.mobile-f-droid-bootstrap-aarch64.tar.xz"; do
+            if [[ -s "$candidate" ]]; then
+              bootstrap_archive="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$bootstrap_archive" ]]; then
+            echo "::error::Termux bootstrap archive is missing (.zip/.tar.xz). Files found:"
+            find "$PWD" -maxdepth 3 -type f \
+              \( -name 'bootstrap-*' -o -name '*.tar.xz' -o -name '*.zip' \) -print
+            exit 1
+          fi
+
+          case "$bootstrap_archive" in
+            *.zip)
+              unzip -q "$bootstrap_archive" -d /tmp/bootstrap-extract
+              ;;
+            *.tar.xz)
+              tar -xJf "$bootstrap_archive" -C /tmp/bootstrap-extract
+              ;;
+            *)
+              echo "::error::Unsupported bootstrap archive: $bootstrap_archive"
+              exit 1
+              ;;
+          esac
+
+          aapt2_path="$(find /tmp/bootstrap-extract -type f -path '*/bin/aapt2' -print -quit)"
+          if [[ -z "$aapt2_path" ]]; then
+            echo "::error::Could not find the ARM64 aapt2 binary in the extracted bootstrap."
+            find /tmp/bootstrap-extract -maxdepth 7 -type f -name aapt2 -print
+            exit 1
+          fi
+          bootstrap_prefix="${aapt2_path%/bin/aapt2}"
+          for required in \
+            bin/aapt bin/aapt2 bin/aidl bin/zipalign \
+            lib/jvm/java-21-openjdk/bin/java; do
+            test -s "$bootstrap_prefix/$required" || {
+              echo "::error::Bootstrap is missing required file: $required"
+              exit 1
+            }
+          done
+
+          (cd "$bootstrap_prefix" && \
+            zip -qr -9 "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip" .)
+          test -s "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip"
+          unzip -t "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip"
+          unzip -l "$GITHUB_WORKSPACE/toolchain-output/bootstrap-aarch64.zip" | \
+            grep -E 'bin/aapt2|lib/jvm/java-21-openjdk/bin/java'
 
       - name: Download Android platform and Gradle distribution
         shell: bash
