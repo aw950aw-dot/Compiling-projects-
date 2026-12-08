@@ -127,7 +127,7 @@ jobs:
             --name com.compilingprojects.mobile \
             --type f-droid \
             --architectures aarch64 \
-            --add openjdk-21,aapt \
+            --add openjdk-21,aapt,aapt2 \
             --disable-bootstrap-second-stage \
             --disable-terminal \
             --disable-tasker \
